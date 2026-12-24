@@ -62,8 +62,9 @@ type WorkerRepo interface {
 }
 
 type Worker struct {
-	repo     WorkerRepo
-	provider network.Provider
+	seccompPath string
+	repo        WorkerRepo
+	provider    network.Provider
 }
 
 func NewWorker(repo WorkerRepo, provider network.Provider) *Worker {
@@ -102,13 +103,17 @@ func (w *Worker) Execute(ctx context.Context, request agentapi.HostActionRequest
 	var err error
 	switch request.Action {
 	case agentapi.ActionCreateHost:
-		err = w.createHost(ctx, request)
+		err = w.withHostProfile(request.HostID, func(scoped *Worker) error {
+			return scoped.createHost(ctx, request)
+		})
 	case agentapi.ActionStartHost:
 		err = w.startHost(ctx, request)
 	case agentapi.ActionStopHost:
 		err = w.stopHost(ctx, request)
 	case agentapi.ActionRebuildHost:
-		err = w.rebuildHost(ctx, request)
+		err = w.withHostProfile(request.HostID, func(scoped *Worker) error {
+			return scoped.rebuildHost(ctx, request)
+		})
 	case agentapi.ActionPrepareHost:
 		err = w.prepareExistingHost(ctx, request)
 	case agentapi.ActionVolumeRemove:
@@ -121,6 +126,13 @@ func (w *Worker) Execute(ctx context.Context, request agentapi.HostActionRequest
 		err = fmt.Errorf("unsupported host action: %s", request.Action)
 	}
 
+	if errors.Is(err, errCodexProfile) {
+		// 还没有开始操作，保留原主机及其运行状态。
+		return agentapi.TaskStatusUpdate{
+			TaskID: request.TaskID, Status: taskStateFailed,
+			ErrorCode: "seccomp_profile_failed", ErrorMessage: err.Error(), LastErrorSummary: summarizeError(err),
+		}
+	}
 	if err != nil {
 		// 失败路径：reload_host_bypass 失败不杀容器（bypass 失败不影响主业务）。
 		if request.Action != agentapi.ActionReloadHostBypass {
@@ -355,6 +367,9 @@ func (w *Worker) buildCreateArgs(request agentapi.HostActionRequest, containerNa
 		args = append(args, "-v", cfgPath+":/etc/sing-box/config.json:ro")
 	}
 
+	if w.seccompPath != "" {
+		args = append(args, "--security-opt", "seccomp="+w.seccompPath)
+	}
 	args = append(args, request.ImageName)
 	return args, nil
 }
@@ -524,7 +539,9 @@ func (w *Worker) startHost(ctx context.Context, request agentapi.HostActionReque
 	if exists, err := w.containerExists(ctx, containerName); err != nil {
 		return err
 	} else if !exists {
-		if err := w.createHost(ctx, request); err != nil {
+		if err := w.withHostProfile(request.HostID, func(scoped *Worker) error {
+			return scoped.createHost(ctx, request)
+		}); err != nil {
 			return err
 		}
 	}
@@ -1327,6 +1344,10 @@ func (w *Worker) containerRunning(ctx context.Context, name string) (bool, error
 func (w *Worker) runDocker(ctx context.Context, args ...string) error {
 	output, err := dockerRunner(ctx, args...)
 	if err != nil {
+		// create 参数含 SSH 密码，不能把整条命令写进任务错误。
+		if len(args) > 0 && args[0] == "create" {
+			return fmt.Errorf("docker create: %w (%s)", err, strings.TrimSpace(string(output)))
+		}
 		return fmt.Errorf("docker %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(output)))
 	}
 

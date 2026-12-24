@@ -6,3 +6,5 @@
 
 # Planning artifacts — documentation, not code
 .planning/** linguist-documentation
+
+internal/runtime/tasks/seccomp/profile.json text eol=lf
